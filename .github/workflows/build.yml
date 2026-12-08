@@ -12,8 +12,132 @@ jobs:
       - run: unzip -q "AIBuilder-plugin-source (2).zip"
       - run: |
           sed -i 's/list.removeIf(s -> s.equalsIgnoreCase(name));/final String fname = name; list.removeIf(s -> s.equalsIgnoreCase(fname));/' mcai/src/main/java/com/example/aibuilder/ActionExecutor.java
+      - run: |
+          cat > mcai/src/main/java/com/example/aibuilder/AIClient.java <<'EOF'
+          package com.example.aibuilder;
+
+          import com.google.gson.JsonArray;
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import org.bukkit.plugin.java.JavaPlugin;
+
+          import java.io.IOException;
+          import java.net.URI;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.time.Duration;
+
+          /** Talks to the free Google Gemini API and returns the JSON action list. */
+          public class AIClient {
+              private static final String DEFAULT_MODEL = "gemini-3.5-flash-lite";
+              private final HttpClient http = HttpClient.newHttpClient();
+              private final JavaPlugin plugin;
+
+              public AIClient(JavaPlugin plugin) {
+                  this.plugin = plugin;
+              }
+
+              private String findKey() {
+                  String key = plugin.getConfig().getString("gemini-api-key", "");
+                  if (key == null || key.isBlank()) {
+                      key = plugin.getConfig().getString("anthropic-api-key", "");
+                  }
+                  return key == null ? "" : key.trim();
+              }
+
+              private String findModel() {
+                  String model = plugin.getConfig().getString("gemini-model", "");
+                  if (model == null || model.isBlank()) {
+                      model = plugin.getConfig().getString("model", "");
+                  }
+                  if (model == null || !model.startsWith("gemini")) {
+                      model = DEFAULT_MODEL;
+                  }
+                  return model.trim();
+              }
+
+              /** Blocking call: run it off the main thread. */
+              public JsonArray ask(String system, String user) throws Exception {
+                  String key = findKey();
+                  if (key.isBlank() || key.startsWith("PASTE")) {
+                      throw new IllegalStateException("Put your Google Gemini API key in config.yml (the anthropic-api-key line) and restart.");
+                  }
+                  if (key.startsWith("sk-ant")) {
+                      throw new IllegalStateException("That is an Anthropic key. Use a free Google Gemini key (starts with AIza).");
+                  }
+
+                  JsonObject sysPart = new JsonObject();
+                  sysPart.addProperty("text", system);
+                  JsonArray sysParts = new JsonArray();
+                  sysParts.add(sysPart);
+                  JsonObject sysInstr = new JsonObject();
+                  sysInstr.add("parts", sysParts);
+
+                  JsonObject userPart = new JsonObject();
+                  userPart.addProperty("text", user);
+                  JsonArray userParts = new JsonArray();
+                  userParts.add(userPart);
+                  JsonObject content = new JsonObject();
+                  content.addProperty("role", "user");
+                  content.add("parts", userParts);
+                  JsonArray contents = new JsonArray();
+                  contents.add(content);
+
+                  JsonObject gen = new JsonObject();
+                  gen.addProperty("responseMimeType", "application/json");
+                  gen.addProperty("maxOutputTokens", 8192);
+
+                  JsonObject body = new JsonObject();
+                  body.add("system_instruction", sysInstr);
+                  body.add("contents", contents);
+                  body.add("generationConfig", gen);
+
+                  String url = "https://generativelanguage.googleapis.com/v1beta/models/" + findModel() + ":generateContent";
+                  HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                          .header("x-goog-api-key", key)
+                          .header("content-type", "application/json")
+                          .timeout(Duration.ofSeconds(90))
+                          .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+                          .build();
+
+                  HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+                  if (res.statusCode() == 429) {
+                      throw new IOException("Free limit reached. Wait a minute and try again.");
+                  }
+                  if (res.statusCode() != 200) {
+                      throw new IOException("API error " + res.statusCode() + ": " + res.body());
+                  }
+
+                  JsonObject root = JsonParser.parseString(res.body()).getAsJsonObject();
+                  JsonArray cands = root.getAsJsonArray("candidates");
+                  if (cands == null || cands.size() == 0) {
+                      throw new IOException("The AI returned nothing (request may have been blocked).");
+                  }
+                  JsonObject first = cands.get(0).getAsJsonObject();
+                  if (!first.has("content")) {
+                      throw new IOException("The AI returned an empty answer.");
+                  }
+                  JsonArray parts = first.getAsJsonObject("content").getAsJsonArray("parts");
+                  StringBuilder sb = new StringBuilder();
+                  for (JsonElement p : parts) {
+                      JsonObject po = p.getAsJsonObject();
+                      if (po.has("thought") && po.get("thought").getAsBoolean()) continue;
+                      if (po.has("text")) sb.append(po.get("text").getAsString());
+                  }
+
+                  String text = sb.toString();
+                  int s = text.indexOf('[');
+                  int e = text.lastIndexOf(']');
+                  if (s < 0 || e < s) throw new IOException("AI did not return a JSON action list: " + text);
+                  return JsonParser.parseString(text.substring(s, e + 1)).getAsJsonArray();
+              }
+          }
+          EOF
       - run: mvn -q -f mcai/pom.xml package
       - uses: actions/upload-artifact@v4
         with:
           name: AIBuilder-jar
           path: mcai/target/AIBuilder-1.0.0.jar
+          
